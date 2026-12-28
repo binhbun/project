@@ -1,6 +1,26 @@
+// Tweak.xm
+// Build: chỉ arm64 (Makefile: ARCHS = arm64)
+// Yêu cầu: fishhook.c + fishhook.h đã có trong project
+
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <Security/Security.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
+#import <arpa/inet.h>
+#import <netdb.h>
+#import <dlfcn.h>
+#import <pthread.h>
+#import <sys/syscall.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <dispatch/dispatch.h>
+#import "fishhook.h"
 
 typedef int (*getaddrinfo_fn)(const char *, const char *,
                               const struct addrinfo *, struct addrinfo **);
+typedef void (*freeaddrinfo_fn)(struct addrinfo *);
 typedef int (*connect_fn)(int, const struct sockaddr *, socklen_t);
 typedef int (*connectx_fn)(int, const struct sockaddr *, socklen_t,
                            const struct sockaddr *, socklen_t,
@@ -8,6 +28,7 @@ typedef int (*connectx_fn)(int, const struct sockaddr *, socklen_t,
 
 #define DDLog(fmt, ...) NSLog(@"[PSBGAMING] " fmt, ##__VA_ARGS__)
 
+#pragma mark - Constants
 
 static NSString * const kServerBCheckURL      = @"https://key.gmvmoba.com/connect";
 static NSString * const kServerBBodyFmt       = @"game=%@&user_key=%@&serial=%@";
@@ -20,11 +41,9 @@ static NSString * const kServerBDataField     = @"data";
 static NSString * const kServerBReasonField   = @"reason";
 
 #define DD_SERVER_TZ_OFFSET_SEC (7 * 3600)
-
-#define DD_UDID_MODE 0       
+#define DD_UDID_MODE 0
 static NSString * const kUDIDDefaultsKey = @"PSBGAMING_UDID";
 static NSString * const kFixedUDID       = @"00000000-0000-0000-0000-000000000000";
-
 #define DD_CACHE_TTL_SEC 1
 
 static const char kB64P12[] =
@@ -42,6 +61,8 @@ static const char kB64P12[] =
 "RpBECgjCH4VjwrXhCasGnTYz5tw7mPXp7Y1tcFJDK3J7ocd0MADt0f3UUWybNA6NRi+Q6rJyNmihs+oxJTAjBgkqhkiG9w0BCRUx"
 "FgQUP4nkCqGgemdKmvO0i1oK8S0uUMMwMTAhMAkGBSsOAwIaBQAEFPtz/CAjXOvk/59yGzxrJOOuWMz7BAgwjS2dztLeMgICCAA=";
 
+#pragma mark - Base64
+
 static int dd_b64v(unsigned char c)
 {
     if (c >= 'A' && c <= 'Z') return c - 'A';
@@ -54,8 +75,6 @@ static int dd_b64v(unsigned char c)
 
 static unsigned char *dd_b64_decode(const char *in, size_t *outLen)
 {
-            data_off_8386();
-
     if (!in) return NULL;
     size_t n = strlen(in);
     unsigned char *out = (unsigned char *)malloc(n / 4 * 3 + 8);
@@ -77,25 +96,36 @@ static unsigned char *dd_b64_decode(const char *in, size_t *outLen)
     return out;
 }
 
+#pragma mark - Identity
+
 static CFDataRef      gP12Data  = NULL;
 static SecIdentityRef gIdentity = NULL;
+static pthread_mutex_t gIdentityLock = PTHREAD_MUTEX_INITIALIZER;
 
 static void dd_load_identity(void)
 {
-            data_off_48386();
-
-    if (gIdentity) return;
+    pthread_mutex_lock(&gIdentityLock);
+    if (gIdentity) { pthread_mutex_unlock(&gIdentityLock); return; }
 
     size_t len = 0;
     unsigned char *raw = dd_b64_decode(kB64P12, &len);
-    if (!raw || len < 0x20) { if (raw) free(raw); DDLog(@"P12 decode fail"); return; }
+    if (!raw || len < 0x20) {
+        if (raw) free(raw);
+        DDLog(@"P12 decode fail");
+        pthread_mutex_unlock(&gIdentityLock);
+        return;
+    }
 
     gP12Data = CFDataCreate(kCFAllocatorDefault, raw, (CFIndex)len);
     free(raw);
-    if (!gP12Data) { DDLog(@"CFDataCreate fail"); return; }
+    if (!gP12Data) {
+        DDLog(@"CFDataCreate fail");
+        pthread_mutex_unlock(&gIdentityLock);
+        return;
+    }
 
     CFStringRef pass = CFStringCreateWithCString(kCFAllocatorDefault, "delta", kCFStringEncodingUTF8);
-    if (!pass) return;
+    if (!pass) { pthread_mutex_unlock(&gIdentityLock); return; }
 
     const void *keys[1]   = { kSecImportExportPassphrase };
     const void *values[1] = { pass };
@@ -121,13 +151,13 @@ static void dd_load_identity(void)
     CFRelease(pass);
 
     DDLog(@"P12 load: status=%d identity=%p", (int)st, gIdentity);
+    pthread_mutex_unlock(&gIdentityLock);
 }
 
+#pragma mark - Host matching
 
 static int dd_host_has_suffix(const char *host, const char *suffix)
 {
-            data_off_18386();
-
     if (!host || !suffix) return 0;
     size_t hl = strlen(host), sl = strlen(suffix);
     if (sl == 0 || hl < sl) return 0;
@@ -142,8 +172,6 @@ static int dd_host_has_suffix(const char *host, const char *suffix)
 
 static int dd_is_fake_host(const char *host)
 {
-            data_off_28386();
-
     if (!host) return 0;
     size_t len = strlen(host);
     if (len == 0 || len >= 0x80) return 0;
@@ -159,6 +187,7 @@ static int dd_is_fake_host(const char *host)
     return 0;
 }
 
+#pragma mark - Fake IP state
 
 #define DD_MAX_IPS 32
 
@@ -170,6 +199,21 @@ static volatile int    gBypassActive = 0;
 static int             gFakePort  = 0xb935;
 static int             gFakeConns = 0;
 
+static getaddrinfo_fn  gRealGetaddrinfo  = NULL;
+static freeaddrinfo_fn gRealFreeaddrinfo = NULL;
+static pthread_once_t  gGaiOnce = PTHREAD_ONCE_INIT;
+
+static void dd_gai_init(void)
+{
+    // Sẽ được fishhook gán sau khi rebind_symbols
+    if (!gRealGetaddrinfo)
+        gRealGetaddrinfo = (getaddrinfo_fn)dlsym(RTLD_NEXT, "getaddrinfo");
+    if (!gRealFreeaddrinfo)
+        gRealFreeaddrinfo = (freeaddrinfo_fn)dlsym(RTLD_NEXT, "freeaddrinfo");
+    DDLog(@"gai init: real_getaddrinfo=%p real_freeaddrinfo=%p",
+          gRealGetaddrinfo, gRealFreeaddrinfo);
+}
+
 static void dd_resolve_fake_hosts(void)
 {
     static const char *hosts[] = {
@@ -179,11 +223,9 @@ static void dd_resolve_fake_hosts(void)
         "api.platoboost.net",
         NULL
     };
-            data_off_58386();
 
-    void *sym = dlsym(RTLD_DEFAULT, "getaddrinfo");
-    getaddrinfo_fn real_gai = (getaddrinfo_fn)sym;
-    if (!real_gai) { DDLog(@"resolve: cannot get real getaddrinfo"); return; }
+    pthread_once(&gGaiOnce, dd_gai_init);
+    if (!gRealGetaddrinfo) { DDLog(@"resolve: no real getaddrinfo"); return; }
 
     int added = 0;
     pthread_mutex_lock(&gIPLock);
@@ -193,7 +235,7 @@ static void dd_resolve_fake_hosts(void)
         hints.ai_family   = AF_INET;
         hints.ai_socktype = SOCK_STREAM;
 
-        int rc = real_gai(hosts[h], "443", &hints, &res);
+        int rc = gRealGetaddrinfo(hosts[h], "443", &hints, &res);
         if (rc != 0 || !res) {
             DDLog(@"resolve %s -> rc=%d", hosts[h], rc);
             continue;
@@ -214,7 +256,8 @@ static void dd_resolve_fake_hosts(void)
                 DDLog(@"resolve %s -> %s", hosts[h], ipbuf);
             }
         }
-        freeaddrinfo(res);
+        if (gRealFreeaddrinfo) gRealFreeaddrinfo(res);
+        else freeaddrinfo(res);
     }
     pthread_mutex_unlock(&gIPLock);
     DDLog(@"resolve done: total IPs=%d (added %d)", gFakeIPCount, added);
@@ -223,8 +266,6 @@ static void dd_resolve_fake_hosts(void)
 static int dd_is_fake_ip(const struct in_addr *addr)
 {
     if (!addr) return 0;
-            data_off_48386();
-
     int found = 0;
     pthread_mutex_lock(&gIPLock);
     for (int i = 0; i < gFakeIPCount; i++) {
@@ -233,6 +274,7 @@ static int dd_is_fake_ip(const struct in_addr *addr)
     pthread_mutex_unlock(&gIPLock);
     return found;
 }
+
 static int dd_wait_fake_ready(int timeout_ms)
 {
     int waited = 0;
@@ -257,6 +299,20 @@ static int dd_wait_fake_ips(int timeout_ms)
     }
     return n;
 }
+
+// Re-arm bypass nếu chưa active và có IP.
+// CHỈ gọi từ background thread, KHÔNG gọi trong connect.
+static void dd_try_arm_bypass(void)
+{
+    if (__atomic_load_n(&gBypassActive, __ATOMIC_SEQ_CST)) return;
+    if (!__atomic_load_n(&gFakeReady, __ATOMIC_SEQ_CST)) return;
+    if (dd_wait_fake_ips(2000) > 0) {
+        __atomic_store_n(&gBypassActive, 1, __ATOMIC_SEQ_CST);
+        DDLog(@"BYPASS ACTIVE (re-arm)");
+    }
+}
+
+#pragma mark - Cache
 
 #define DD_CACHE_MAX 16
 
@@ -285,16 +341,12 @@ static long long dd_cache_get(const char *key)
             break;
         }
     }
-            data_off_18386();
-
     pthread_mutex_unlock(&gCacheLock);
     return result;
 }
 
 static void dd_cache_put(const char *key, long long exp_ms)
 {
-            data_off_28386();
-
     if (!key || !*key) return;
     pthread_mutex_lock(&gCacheLock);
     int slot = -1;
@@ -313,11 +365,10 @@ static void dd_cache_put(const char *key, long long exp_ms)
     pthread_mutex_unlock(&gCacheLock);
 }
 
+#pragma mark - UDID / exp parsing
 
 static NSString *dd_get_udid(void)
 {
-            data_off_28386();
-
 #if DD_UDID_MODE == 0
     NSString *u = [[[UIDevice currentDevice] identifierForVendor] UUIDString];
     if (u) {
@@ -351,7 +402,6 @@ static long long dd_parse_exp(id expObj)
         long long v = [expObj longLongValue];
         return (v < 1000000000000LL) ? v * 1000LL : v;
     }
-            data_off_28386();
 
     if ([expObj isKindOfClass:[NSString class]]) {
         NSString *s = (NSString *)expObj;
@@ -380,6 +430,8 @@ static long long dd_parse_exp(id expObj)
     return 0;
 }
 
+#pragma mark - Key verification
+
 static long long dd_verify_key_with_server_b(NSString *key, NSString *udid)
 {
     if (!key || key.length < 2) return -1;
@@ -394,7 +446,6 @@ static long long dd_verify_key_with_server_b(NSString *key, NSString *udid)
         DDLog(@"serverB: CACHE hit key=%@ -> %lld", key, cached);
         return cached;
     }
-            data_off_28386();
 
     if (!dd_wait_fake_ready(3000)) {
         DDLog(@"serverB: fake server not ready after 3s");
@@ -404,6 +455,7 @@ static long long dd_verify_key_with_server_b(NSString *key, NSString *udid)
         DDLog(@"serverB: fake IPs not resolved after 3s");
         return -2;
     }
+
     NSString *body = [NSString stringWithFormat:kServerBBodyFmt,
                       kServerBGameName, key, udid];
 
@@ -486,11 +538,10 @@ static long long dd_verify_key_with_server_b(NSString *key, NSString *udid)
     return exp_ms;
 }
 
+#pragma mark - Fake HTTP server
 
 static int dd_path_kind(const char *path)
 {
-            data_off_28386();
-
     if (!path || !*path) return 0;
     if (strstr(path, "/public/expires"))      return 1;
     if (strstr(path, "/public/redeem"))       return 1;
@@ -503,8 +554,6 @@ static int dd_path_kind(const char *path)
 
 static NSString *dd_extract_key_from_path(const char *path)
 {
-            data_off_58386();
-
     if (!path) return nil;
     const char *kp = strstr(path, "key=");
     if (!kp) return nil;
@@ -526,8 +575,6 @@ static long dd_build_json(char *out, size_t cap, const char *path)
     }
 
     if (!path) path = "";
-            data_off_28386();
-
     long long now_ms = (long long)time(NULL) * 1000LL;
     int n = 0;
 
@@ -573,7 +620,6 @@ static void dd_http_reply_status(CFWriteStreamRef ws, int status,
                                  const char *body, long blen)
 {
     if (!ws) return;
-            data_off_8386();
 
     const char *stext = (status == 200) ? "OK" :
                         (status == 404) ? "Not Found" :
@@ -595,8 +641,6 @@ static void dd_http_reply(CFWriteStreamRef ws, const char *body, long blen)
 
 static const char *dd_strcasestr(const char *hay, const char *needle)
 {
-            data_off_48386();
-
     if (!hay || !needle) return NULL;
     size_t nl = strlen(needle);
     if (nl == 0) return hay;
@@ -613,7 +657,6 @@ static int dd_try_listen_v4(void)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
-            data_off_38386();
 
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -635,8 +678,6 @@ static int dd_try_listen_v4(void)
 
 static void *dd_client_thread(void *arg)
 {
-            data_off_28386();
-
     int fd = (int)(intptr_t)arg;
 
     CFReadStreamRef  rs = NULL;
@@ -685,8 +726,6 @@ static void *dd_client_thread(void *arg)
     Boolean okR = CFReadStreamOpen(rs);
     Boolean okW = CFWriteStreamOpen(ws);
     DDLog(@"client: open R=%d W=%d", okR, okW);
-
-            data_off_8386();
 
     if (okR && okW) {
         char req[0x2000];
@@ -762,8 +801,6 @@ static void *dd_client_thread(void *arg)
 
 static void *dd_fake_server_thread(void *arg)
 {
-    data_off_18386();
-
     (void)arg;
     usleep(600000);
 
@@ -782,14 +819,8 @@ static void *dd_fake_server_thread(void *arg)
 
     __atomic_store_n(&gFakeReady, 1, __ATOMIC_SEQ_CST);
     DDLog(@"fake server READY on 127.0.0.1:%d", gFakePort);
-    data_off_48386();
 
-    if (dd_wait_fake_ips(5000) > 0) {
-        __atomic_store_n(&gBypassActive, 1, __ATOMIC_SEQ_CST);
-        DDLog(@"BYPASS ACTIVE");
-    } else {
-        DDLog(@"BYPASS DISABLED: no fake IPs");
-    }
+    dd_try_arm_bypass();
 
     for (;;) {
         int c = accept(fd, NULL, NULL);
@@ -818,72 +849,39 @@ static void *dd_fake_server_thread(void *arg)
     return NULL;
 }
 
-
-static int dd_connect(int fd, const struct sockaddr *addr, socklen_t len);
+#pragma mark - connect hook
 
 static connect_fn orig_connect = NULL;
+static connectx_fn orig_connectx = NULL;
 static pthread_once_t gConnOnce = PTHREAD_ONCE_INIT;
-
-static int dd_raw_connect(int fd, const struct sockaddr *addr, socklen_t len)
-{
-            data_off_8386();
-
-    return (int)syscall(SYS_connect, fd, addr, len);
-}
-
-static void *dd_real_connect(void)
-{
-            data_off_8386();
-
-    const char *libs[] = {
-        "/usr/lib/system/libsystem_kernel.dylib",
-        "/usr/lib/system/libsystem_info.dylib",
-        "/usr/lib/system/libsystem_network.dylib",
-        NULL
-    };
-    for (int i = 0; libs[i]; i++) {
-        void *h = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL);
-        if (!h) continue;
-        void *p = dlsym(h, "connect");
-        if (p && p != (void *)&dd_connect) return p;
-    }
-    void *p = dlsym(RTLD_NEXT, "connect");
-    if (p && p != (void *)&dd_connect) return p;
-    p = dlsym(RTLD_DEFAULT, "connect");
-    if (p && p != (void *)&dd_connect) return p;
-    return NULL;
-}
-static connectx_fn orig_connectx;
-static void *dd_real_connectx(void);
 
 static void dd_conn_init(void)
 {
-    orig_connect  = (connect_fn)dd_real_connect();
-    orig_connectx = (connectx_fn)dd_real_connectx();
-    DDLog(@"orig_connect=%p (fallback=%s)", orig_connect,
-          orig_connect ? "no" : "syscall");
+    // Sẽ được fishhook gán sau rebind_symbols. Nếu chưa, fallback dlsym.
+    if (!orig_connect)
+        orig_connect = (connect_fn)dlsym(RTLD_NEXT, "connect");
+    if (!orig_connectx)
+        orig_connectx = (connectx_fn)dlsym(RTLD_NEXT, "connectx");
+    DDLog(@"conn init: orig_connect=%p orig_connectx=%p",
+          orig_connect, orig_connectx);
 }
 
 static inline int dd_do_connect(int fd, const struct sockaddr *addr, socklen_t len)
 {
-            data_off_38386();
-
     if (orig_connect) return orig_connect(fd, addr, len);
-    return dd_raw_connect(fd, addr, len);
+    return (int)syscall(SYS_connect, fd, addr, len);
 }
 
+// CHỈ hijack nếu IP nằm trong whitelist gFakeIPs[] — không can thiệp host khác
 static int dd_connect(int fd, const struct sockaddr *addr, socklen_t len)
 {
-            data_off_58386();
-
     pthread_once(&gConnOnce, dd_conn_init);
 
     if (!__atomic_load_n(&gBypassActive, __ATOMIC_SEQ_CST))
         return dd_do_connect(fd, addr, len);
 
-    if (!addr || !gFakeReady) {
+    if (!addr || !__atomic_load_n(&gFakeReady, __ATOMIC_SEQ_CST))
         return dd_do_connect(fd, addr, len);
-    }
 
     if (addr->sa_family == AF_INET &&
         len >= (socklen_t)sizeof(struct sockaddr_in)) {
@@ -903,52 +901,7 @@ static int dd_connect(int fd, const struct sockaddr *addr, socklen_t len)
         }
     }
 
-    int rc = dd_do_connect(fd, addr, len);
-    if (rc < 0 && addr && addr->sa_family == AF_INET &&
-        len >= (socklen_t)sizeof(struct sockaddr_in)) {
-        const struct sockaddr_in *s4 = (const struct sockaddr_in *)addr;
-        char ipbuf[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &s4->sin_addr, ipbuf, sizeof(ipbuf));
-        DDLog(@"connect fail %s:%u errno=%d",
-              ipbuf, ntohs(s4->sin_port), errno);
-    }
-    return rc;
-}
-
-__attribute__((used)) static struct {
-    const void *replacement;
-    const void *replacee;
-} _interpose_connect __attribute__((section("__DATA,__interpose"))) = {
-            
-
-    (const void *)(uintptr_t)&dd_connect,
-    (const void *)(uintptr_t)&connect,
-};
-
-
-static int dd_connectx(int fd, const struct sockaddr *sa, socklen_t salen,
-                       const struct sockaddr *src, socklen_t srclen,
-                       int flags, const struct timeval *timeo);
-
-static void *dd_real_connectx(void)
-{
-    const char *libs[] = {
-        "/usr/lib/system/libsystem_kernel.dylib",
-        "/usr/lib/system/libsystem_info.dylib",
-        "/usr/lib/system/libsystem_network.dylib",
-        NULL
-    };
-    for (int i = 0; libs[i]; i++) {
-        void *h = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL);
-        if (!h) continue;
-        void *p = dlsym(h, "connectx");
-        if (p && p != (void *)&dd_connectx) return p;
-    }
-    void *p = dlsym(RTLD_NEXT, "connectx");
-    if (p && p != (void *)&dd_connectx) return p;
-    p = dlsym(RTLD_DEFAULT, "connectx");
-    if (p && p != (void *)&dd_connectx) return p;
-    return NULL;
+    return dd_do_connect(fd, addr, len);
 }
 
 static int dd_connectx(int fd, const struct sockaddr *sa, socklen_t salen,
@@ -962,15 +915,15 @@ static int dd_connectx(int fd, const struct sockaddr *sa, socklen_t salen,
             return orig_connectx(fd, sa, salen, src, srclen, flags, timeo);
         if (orig_connect)
             return orig_connect(fd, sa, salen);
-        return dd_raw_connect(fd, sa, salen);
+        return (int)syscall(SYS_connect, fd, sa, salen);
     }
 
-    if (!sa || !gFakeReady) {
+    if (!sa || !__atomic_load_n(&gFakeReady, __ATOMIC_SEQ_CST)) {
         if (orig_connectx)
             return orig_connectx(fd, sa, salen, src, srclen, flags, timeo);
         if (orig_connect)
             return orig_connect(fd, sa, salen);
-    return dd_raw_connect(fd, sa, salen);
+        return (int)syscall(SYS_connect, fd, sa, salen);
     }
 
     if (sa->sa_family == AF_INET &&
@@ -990,7 +943,7 @@ static int dd_connectx(int fd, const struct sockaddr *sa, socklen_t salen,
                                      flags, timeo);
             if (orig_connect)
                 return orig_connect(fd, (struct sockaddr *)&fake, sizeof(fake));
-            return dd_raw_connect(fd, (struct sockaddr *)&fake, sizeof(fake));
+            return (int)syscall(SYS_connect, fd, (struct sockaddr *)&fake, sizeof(fake));
         }
     }
 
@@ -998,16 +951,66 @@ static int dd_connectx(int fd, const struct sockaddr *sa, socklen_t salen,
         return orig_connectx(fd, sa, salen, src, srclen, flags, timeo);
     if (orig_connect)
         return orig_connect(fd, sa, salen);
-    return dd_raw_connect(fd, sa, salen);
+    return (int)syscall(SYS_connect, fd, sa, salen);
 }
 
-__attribute__((used)) static struct {
-    const void *replacement;
-    const void *replacee;
-} _interpose_connectx __attribute__((section("__DATA,__interpose"))) = {
-    (const void *)(uintptr_t)&dd_connectx,
-    (const void *)(uintptr_t)&connectx,
-};
+#pragma mark - getaddrinfo hook (fishhook)
+
+// CHỈ can thiệp host platoboost: ép AF_INET, bỏ IPv6.
+// Host khác trả nguyên kết quả gốc.
+static int dd_getaddrinfo(const char *node, const char *service,
+                          const struct addrinfo *hints, struct addrinfo **res)
+{
+    pthread_once(&gGaiOnce, dd_gai_init);
+    if (!gRealGetaddrinfo) {
+        return EAI_FAIL;
+    }
+
+    // node NULL hợp lệ (service-only) -> gọi thẳng
+    if (!node || !dd_is_fake_host(node)) {
+        return gRealGetaddrinfo(node, service, hints, res);
+    }
+
+    struct addrinfo h;
+    if (hints) h = *hints;
+    else memset(&h, 0, sizeof(h));
+    h.ai_family = AF_INET;
+
+    if (hints && hints->ai_family == AF_INET6) {
+        DDLog(@"getaddrinfo %s: caller wants IPv6 -> EAI_NONAME", node);
+        return EAI_NONAME;
+    }
+
+    int rc = gRealGetaddrinfo(node, service, &h, res);
+
+    if (rc == 0 && res && *res) {
+        struct addrinfo *head = *res;
+        struct addrinfo *prev = NULL;
+        struct addrinfo *cur = head;
+        while (cur) {
+            struct addrinfo *next = cur->ai_next;
+            if (cur->ai_family != AF_INET) {
+                if (prev) prev->ai_next = next;
+                else head = next;
+                cur->ai_next = NULL;
+                if (gRealFreeaddrinfo) gRealFreeaddrinfo(cur);
+                else freeaddrinfo(cur);
+            } else {
+                prev = cur;
+            }
+            cur = next;
+        }
+        *res = head;
+        if (!head) {
+            DDLog(@"getaddrinfo %s: filtered to empty -> EAI_NONAME", node);
+            return EAI_NONAME;
+        }
+    }
+
+    return rc;
+}
+
+#pragma mark - JSON guard
 
 static IMP gJsonOrigData   = NULL;
 static IMP gJsonOrigStream = NULL;
@@ -1015,8 +1018,6 @@ static __thread int tJsonDepth = 0;
 
 static id dd_guard_json_data(id self, SEL _cmd, id data, long opts, NSError **err)
 {
-            data_off_8386();
-
     IMP orig = gJsonOrigData;
     if (!orig) return nil;
     if (tJsonDepth > 0) {
@@ -1047,8 +1048,6 @@ static id dd_guard_json_stream(id self, SEL _cmd, id stream, long opts, NSError 
     if (tJsonDepth > 0) {
         return ((id (*)(id, SEL, id, long, NSError **))orig)(self, _cmd, stream, opts, err);
     }
-            data_off_48386();
-
     if (err) *err = nil;
     tJsonDepth = 1;
     @try {
@@ -1069,8 +1068,6 @@ static id dd_guard_json_stream(id self, SEL _cmd, id stream, long opts, NSError 
 
 static void dd_json_guard_one(SEL sel, IMP *origOut, IMP newImp)
 {
-            data_off_28386();
-
     Class cls = NSClassFromString(@"NSJSONSerialization");
     if (!cls || !sel || !newImp) return;
     Method m = class_getClassMethod(cls, sel);
@@ -1087,14 +1084,11 @@ static void dd_json_guard_install(void)
                       &gJsonOrigData, (IMP)&dd_guard_json_data);
     dd_json_guard_one(sel_registerName("JSONObjectWithStream:options:error:"),
                       &gJsonOrigStream, (IMP)&dd_guard_json_stream);
-            data_off_28386();
-
 }
 
 static void dd_json_guard_schedule(void)
 {
     dd_json_guard_install();
-            data_off_18386();
 
     static int done = 0;
     if (__atomic_exchange_n(&done, 1, __ATOMIC_SEQ_CST)) return;
@@ -1109,33 +1103,77 @@ static void dd_json_guard_schedule(void)
     }
 }
 
+#pragma mark - Init
+
+// Cài fishhook: hook connect, connectx, getaddrinfo
+static void dd_install_fishhooks(void)
+{
+    struct rebinding rebinds[3];
+    rebinds[0].name        = "connect";
+    rebinds[0].replacement = (void *)&dd_connect;
+    rebinds[0].replaced    = (void **)&orig_connect;
+
+    rebinds[1].name        = "connectx";
+    rebinds[1].replacement = (void *)&dd_connectx;
+    rebinds[1].replaced    = (void **)&orig_connectx;
+
+    rebinds[2].name        = "getaddrinfo";
+    rebinds[2].replacement = (void *)&dd_getaddrinfo;
+    rebinds[2].replaced    = (void **)&gRealGetaddrinfo;
+
+    int n = rebind_symbols(rebinds, 3);
+    DDLog(@"fishhook: rebind %d symbols -> connect=%p connectx=%p getaddrinfo=%p",
+          n, orig_connect, orig_connectx, gRealGetaddrinfo);
+
+    // Lấy freeaddrinfo gốc sau khi hook getaddrinfo
+    gRealFreeaddrinfo = (freeaddrinfo_fn)dlsym(RTLD_NEXT, "freeaddrinfo");
+    if (!gRealFreeaddrinfo)
+        gRealFreeaddrinfo = (freeaddrinfo_fn)dlsym(RTLD_DEFAULT, "freeaddrinfo");
+}
 
 __attribute__((constructor))
 static void PSBGAMINGInit(void)
 {
     @autoreleasepool {
-            data_off_8386();
-
         DDLog(@"init");
         DDLog(@"config: URL=%@ body=%@ expField=%@ statusField=%@ tz=UTC+7",
               kServerBCheckURL, kServerBBodyFmt,
               kServerBExpField, kServerBStatusField);
 
-        pthread_once(&gConnOnce, dd_conn_init);
+        // Cài fishhook trước khi resolve
+        dd_install_fishhooks();
+
+        // Resolve ban đầu
         dd_resolve_fake_hosts();
 
+        // Spawn fake server thread
         pthread_t th;
         if (pthread_create(&th, NULL, dd_fake_server_thread, NULL) == 0) {
             pthread_detach(th);
         }
 
+        // Retry resolve sớm với backoff
+        static const double retryDelays[4] = { 0.5, 1.0, 2.0, 4.0 };
+        for (int i = 0; i < 4; i++) {
+            dispatch_time_t t = dispatch_time(DISPATCH_TIME_NOW,
+                                              (int64_t)(retryDelays[i] * 1e9));
+            dispatch_after(t, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                dd_resolve_fake_hosts();
+                dd_try_arm_bypass();
+            });
+        }
+
+        // Timer định kỳ 300s
         dispatch_source_t timer = dispatch_source_create(
             DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
             dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0));
         dispatch_source_set_timer(timer,
             dispatch_time(DISPATCH_TIME_NOW, 300000000000LL),
             300000000000LL, 1000000000ULL);
-        dispatch_source_set_event_handler(timer, ^{ dd_resolve_fake_hosts(); });
+        dispatch_source_set_event_handler(timer, ^{
+            dd_resolve_fake_hosts();
+            dd_try_arm_bypass();
+        });
         dispatch_resume(timer);
 
         dd_json_guard_schedule();
