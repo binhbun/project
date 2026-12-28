@@ -6,6 +6,155 @@
 #import <mach/mach.h>
 #import <stdlib.h>
 #import <stdint.h>
+#import <UIKit/UIKit.h>
+#import <CoreText/CoreText.h>
+#import <objc/runtime.h>
+#import <mach-o/getsect.h>
+#import <mach-o/loader.h>
+#import <dlfcn.h>
+#import "fishhook.h"
+#import <sys/stat.h>
+#import <fcntl.h>
+#import <stdarg.h>
+
+#import <malloc/malloc.h>
+#define RO_FONT_COUNT 6
+static NSString * const kROFontKey = @"RO_Font";
+// 0 = font hệ thống. Tên section phải khớp với LDFLAGS.
+static const char *kROFontSect[RO_FONT_COUNT]  = { NULL, "__ro_bevn", "__ro_hand", "__ro_mine", "__ro_pacifico", "__ro_vt323" };
+// Cân lại cỡ chữ vì mỗi font rộng/hẹp khác nhau
+static const CGFloat kROFontScale[RO_FONT_COUNT] = { 1.0, 0.95, 1.10, 0.80, 0.85, 1.20 };
+
+static NSInteger ROFontIndex(void) {
+    NSInteger i = [[NSUserDefaults standardUserDefaults] integerForKey:kROFontKey];
+    return (i >= 0 && i < RO_FONT_COUNT) ? i : 0;
+}
+
+static id ROFontDescriptor(NSInteger i) {
+    static id cache[RO_FONT_COUNT];
+    if (i <= 0 || i >= RO_FONT_COUNT) return nil;
+    if (cache[i]) return cache[i];
+    Dl_info info;
+    if (!dladdr((const void *)&ROFontIndex, &info)) return nil;
+    unsigned long size = 0;
+    uint8_t *bytes = getsectiondata((const struct mach_header_64 *)info.dli_fbase, "__TEXT", kROFontSect[i], &size);
+    if (!bytes || !size) { NSLog(@"[RobloxOptimizer] Thiếu font %s", kROFontSect[i]); return nil; }
+    NSData *data = [NSData dataWithBytesNoCopy:bytes length:size freeWhenDone:NO];
+    cache[i] = CFBridgingRelease(CTFontManagerCreateFontDescriptorFromData((__bridge CFDataRef)data));
+    return cache[i];
+}
+
+// sys = font hệ thống gốc, dùng khi chọn "Hệ thống" hoặc font lỗi
+static UIFont *ROFontFrom(UIFont *sys) {
+    NSInteger i = ROFontIndex();
+    id desc = ROFontDescriptor(i);
+    if (!desc) return sys;
+    return (UIFont *)CFBridgingRelease(CTFontCreateWithFontDescriptor(
+        (__bridge CTFontDescriptorRef)desc, sys.pointSize * kROFontScale[i], NULL));
+}
+static UIFont *ROFont(CGFloat size, UIFontWeight weight) {
+    return ROFontFrom([UIFont systemFontOfSize:size weight:weight]);
+}
+
+// Đổi font cho label, nút, ô nhập trong cả cây view
+static void ROApplyFonts(UIView *v) {
+    static const void *kOrig = &kOrig;
+    if (!v || [v isKindOfClass:[UISegmentedControl class]] || [v isKindOfClass:[UISwitch class]]) return;
+    UILabel *label = nil;
+    if ([v isKindOfClass:[UILabel class]]) label = (UILabel *)v;
+    else if ([v isKindOfClass:[UIButton class]]) label = ((UIButton *)v).titleLabel;
+    UITextField *field = [v isKindOfClass:[UITextField class]] ? (UITextField *)v : nil;
+    UIFont *current = label ? label.font : field.font;
+    if (current) {
+        UIFont *orig = objc_getAssociatedObject(v, kOrig);
+        if (!orig) {
+            orig = current;
+            objc_setAssociatedObject(v, kOrig, orig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        label.font = ROFontFrom(orig);
+        field.font = ROFontFrom(orig);
+        label.adjustsFontSizeToFitWidth = YES;
+        label.minimumScaleFactor = 0.7;
+    }
+    if ([v isKindOfClass:[UIButton class]] || field) return;
+    for (UIView *sub in v.subviews) ROApplyFonts(sub);
+}
+
+@interface ROFontPicker : UISegmentedControl
+@property (nonatomic, copy) void (^onChange)(void);
+@end
+@implementation ROFontPicker
+- (instancetype)init {
+    self = [super initWithItems:@[@"Mặc Định", @"Be VN", @"Patrick Hand", @"Pixel (Minecraft)", @"Pacifico", @"Retro"]];
+    if (self) {
+        self.apportionsSegmentWidthsByContent = YES;
+        self.selectedSegmentIndex = ROFontIndex();
+        self.backgroundColor = [UIColor colorWithRed:0.14 green:0.18 blue:0.28 alpha:1.0];
+        if (@available(iOS 13.0, *))
+            self.selectedSegmentTintColor = [UIColor colorWithRed:0.22 green:0.52 blue:1.0 alpha:1.0];
+        [self addTarget:self action:@selector(picked) forControlEvents:UIControlEventValueChanged];
+        [self refresh];
+    }
+    return self;
+}
+- (void)refresh {
+    NSDictionary *attr = @{ NSForegroundColorAttributeName: [UIColor whiteColor],
+                            NSFontAttributeName: ROFont(12, UIFontWeightMedium) };
+    [self setTitleTextAttributes:attr forState:UIControlStateNormal];
+    [self setTitleTextAttributes:attr forState:UIControlStateSelected];
+}
+- (void)picked {
+    [[NSUserDefaults standardUserDefaults] setInteger:self.selectedSegmentIndex forKey:kROFontKey];
+    [self refresh];
+    if (self.onChange) self.onChange();
+}
+@end
+
+
+
+static char ROGameFontPath[1024];
+static int (*ROOrigOpen)(const char *, int, ...);
+static FILE *(*ROOrigFopen)(const char *, const char *);
+static int (*ROOrigStat)(const char *, struct stat *);
+
+static const char *ROFontRedirect(const char *p) {
+    if (!p || !strstr(p, "/content/fonts/")) return p;
+    const char *ext = strrchr(p, '.');
+    if (!ext || (strcasecmp(ext, ".ttf") && strcasecmp(ext, ".otf"))) return p;
+    const char *name = strrchr(p, '/') + 1;
+    if (strcasestr(name, "emoji") || strcasestr(name, "icon") || strcasestr(name, "cjk")) return p;
+    return ROGameFontPath;
+}
+static int ROOpen(const char *p, int flags, ...) {
+    int mode = 0;
+    if (flags & O_CREAT) { va_list a; va_start(a, flags); mode = va_arg(a, int); va_end(a); }
+    if ((flags & O_ACCMODE) == O_RDONLY) p = ROFontRedirect(p);
+    return ROOrigOpen(p, flags, mode);
+}
+static FILE *ROFopen(const char *p, const char *m) {
+    if (m && m[0] == 'r' && !strchr(m, '+')) p = ROFontRedirect(p);
+    return ROOrigFopen(p, m);
+}
+static int ROStat(const char *p, struct stat *s) { return ROOrigStat(ROFontRedirect(p), s); }
+
+static void ROInstallGameFontHook(void) {
+    NSInteger i = ROFontIndex();
+    if (i == 0) return;
+    Dl_info info;
+    if (!dladdr((const void *)&ROFontIndex, &info)) return;
+    unsigned long size = 0;
+    uint8_t *bytes = getsectiondata((const struct mach_header_64 *)info.dli_fbase, "__TEXT", kROFontSect[i], &size);
+    if (!bytes || !size) return;
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"ro_gamefont.ttf"];
+    if (![[NSData dataWithBytes:bytes length:size] writeToFile:path atomically:YES]) return;
+    strlcpy(ROGameFontPath, path.fileSystemRepresentation, sizeof(ROGameFontPath));
+    struct rebinding r[] = {
+        {"open",  (void *)ROOpen,  (void **)&ROOrigOpen},
+        {"fopen", (void *)ROFopen, (void **)&ROOrigFopen},
+        {"stat",  (void *)ROStat,  (void **)&ROOrigStat},
+    };
+    rebind_symbols(r, 3);
+}
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -89,6 +238,16 @@ static void ROLayoutHud(void) {
     hud.transform = CGAffineTransformMakeRotation(atan2(right.y - c.y, right.x - c.x));
 }
 
+static void RORainbow(UILabel *label) {
+    __weak UILabel *weakLabel = label;
+    NSTimer *timer = [NSTimer timerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) {
+        UILabel *l = weakLabel;
+        if (!l) { [t invalidate]; return; }
+        l.textColor = [UIColor colorWithHue:fmod(CACurrentMediaTime() * 0.3, 1.0) saturation:0.8 brightness:1.0 alpha:1.0];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+}
+
 static void ROAttachHud(UIWindow *host) {
     if (ROHudLabel || !host) return;
 
@@ -97,7 +256,9 @@ static void ROAttachHud(UIWindow *host) {
     hud.adjustsFontSizeToFitWidth = YES;
     hud.minimumScaleFactor = 0.7;
     hud.textColor = [UIColor whiteColor];
-    hud.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+    hud.backgroundColor = [UIColor clearColor];
+    hud.shadowColor = [UIColor colorWithWhite:0 alpha:0.8];
+    hud.shadowOffset = CGSizeMake(1, 1);
     hud.textAlignment = NSTextAlignmentCenter;
     hud.layer.cornerRadius = 8;
     hud.clipsToBounds = YES;
@@ -106,6 +267,8 @@ static void ROAttachHud(UIWindow *host) {
     hud.text = @"FPS: --";
     [host addSubview:hud];
     ROHudLabel = hud;
+    ROApplyFonts(hud);
+    RORainbow(hud);
 
     NSTimer *timer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
         (void)t;
@@ -119,8 +282,8 @@ static void ROAttachHud(UIWindow *host) {
 static const uint8_t kROXor_TITLE[]        = {0x0A,0x08,0x1E,0x7D,0x19,0x1E,0x2D,0x28,0x2C,0x24};
 static const uint8_t kROXor_RESET[]        = {0x11,0x33,0x9F,0xE9,0x37,0x7F,0x10,0x09,0x83,0xD8,0xC1,0x06,0x46,0x0A,0x89,0xD3,0xDD,0x08,0x4C,0xA9,0xFF,0x8E,0xCB,0xFA,0x1C,0x1B};
 static const uint8_t kROXor_S_LIGHT[]      = {0x09,0x32,0x9F,0xF7,0x2B,0x7F,0x0E,0x09,0x83,0xD9,0xDD};
-static const uint8_t kROXor_S_BAL[]        = {0x19,0x98,0xFE,0x33,0x7E,0x3D,0x81,0xDB,0xD3,0x0D,0x03};
-static const uint8_t kROXor_S_MAN[]        = {0x0E,0x33,0xBD,0xE6,0xF9,0x7F,0x03,0xA2,0xD6,0x0D,0x03};
+static const uint8_t kROXor_S_BAL[]        = {0x17,0xBA,0xE6,0xEA,0x3D,0x7F,0xA4,0xF0,0x83,0xD8,0xEF,0x0B,0x0E};
+static const uint8_t kROXor_S_MAN[]        = {0x0E,0x98,0xE5,0x24,0x7E,0x3C,0x08,0x80,0xD9,0xEA,0x0A,0x0D};
 static const uint8_t kROXor_SCALE_LBL[]    = {0x9E,0xCB,0xBD,0xE6,0xC7,0x7F,0x10,0x09,0xA1,0xC1,0x0A,0x45,0x01,0x0E,0x89,0xD3,0xC9,0x02,0x56};
 static const uint8_t kROXor_FPS_LBL[]      = {0x1C,0x0B,0x0F,0x7D,0x33,0xBE,0xDB,0xC4,0x01,0x43,0x10,0x0C,0xA5,0xCD,0x1D,0x53};
 static const uint8_t kROXor_TEX_LBL[]      = {0x1D,0x32,0xBD,0xE7,0xFD,0x32,0x40,0x15,0x07,0x1B,0x10,0x10,0x14,0x02,0x48,0x41,0x09,0x03,0x8D,0xD6,0xFF,0x01,0x17,0x51,0x04,0xB7,0xF7,0x1B,0x11,0x5E,0x42};
@@ -129,7 +292,7 @@ static const uint8_t kROXor_FX_LBL[]       = {0x0E,0xBA,0xE6,0xF2,0x2A,0x7F,0x08
 static const uint8_t kROXor_SIZE_LBL[]     = {0x0E,0x3E,0x24,0x29,0x2B,0x2D,0x05,0x41,0x16,0x82,0xDF,0xF4,0x0F,0x47,0xAC,0xF8,0x0B,0x51};
 static const uint8_t kROXor_SAVE_EXIT[]    = {0x16,0x9D,0xEC,0x28,0x7E,0x79,0x40,0x35,0x0A,0x0C,0xA7,0xC4,0x12};
 static const uint8_t kROXor_CLOSE[]        = {0x9E,0xCB,0x9F,0xEE,0x30,0x38,0x40,0x0C,0x07,0x0D,0x11};
-static const uint8_t kROXor_HINT[]         = {0x19,0x33,0xBD,0xE7,0xFF,0x32,0x40,0x53,0x42,0x0F,0x85,0xDF,0xC1,0x09,0x48,0x0B,0x8B,0xD1,0xDD,0x03,0x09,0x4F,0x43,0x51,0x1C,0x14,0xB7,0xC6,0x18,0x57,0x0C,0x18,0x03,0x5B,0xB8,0xEC,0x9F,0xC4,0x03,0xA1,0x63,0x39,0x2D,0xEB,0xA9,0xEF,0xE1,0x68,0x31,0x0C,0xE2,0xAD,0xE7,0xEC,0xFF,0xFF,0xB2,0xE5,0x57,0x35,0xB6,0xFA,0xFD,0xF7,0xEF};
+static const uint8_t kROXor_HINT[]         = {0x0E,0x3A,0x2C,0x7D,0x6D,0x7F,0x0E,0x06,0xA1,0xD0,0x0A,0x45,0x54,0x47,0xAC,0xF8,0x8B,0xD0,0xEF,0x4D,0x8F,0xD5,0xD9,0x1F,0x5D,0x1B,0x1D,0x94,0xCD,0xF0,0x16,0x59,0x13,0x18,0x13,0x13,0x5E,0x09,0x43,0x21,0xA2,0xEE,0xE1,0xEB,0xF3};
 static const uint8_t kROXor_DISCORD[]      = {0x1E,0x32,0x2F,0x3E,0x31,0x2D,0x04};
 static const uint8_t kROXor_OK[]           = {0x15,0x10};
 static const uint8_t kROXor_DONE[]         = {0x02,0x34,0x32,0x3A};
@@ -146,7 +309,7 @@ static const uint8_t kROXor_URL_LOGO[]     = {0x32,0x2F,0x28,0x2D,0x2D,0x65,0x4F
 static const uint8_t kROXor_LOGO_FILE[]    = {0x2A,0x28,0x3E,0x02,0x32,0x30,0x07,0x0E,0x4C,0x13,0x0A,0x02};
 static const uint8_t kROXor_FPS_FMT[]      = {0x0A,0x08,0x1E,0x7D,0x19,0x1E,0x2D,0x28,0x2C,0x24,0x44,0x19,0x46,0x42,0x46,0x59,0x0C,0x4B,0x2A,0x3D,0x3D,0x4F,0xB2,0xC6,0x52,0x56,0x5A,0x45,0x10,0x57,0x35,0x3B,0x5A,0xB9,0xCB,0x5D,0x5B,0x3F};
 static const uint8_t kROXor_MODE_POT[]     = {0x09,0x32,0x9F,0xF7,0x2B,0x7F,0x0E,0x09,0x83,0xD9,0xDD};
-static const uint8_t kROXor_MODE_BAL[]     = {0x19,0x98,0xFE,0x33,0x7E,0x3D,0x81,0xDB,0xD3,0x0D,0x03};
+static const uint8_t kROXor_MODE_BAL[]     = {0x17,0xBA,0xE6,0xEA,0x3D,0x7F,0xA4,0xF0,0x83,0xD8,0xEF,0x0B,0x0E};
 static const uint8_t kROXor_MODE_MAN[]     = {0x0E,0x33,0xBD,0xE6,0xF9,0x7F,0x03,0xA2,0xD6,0x0D,0x03};
 static const uint8_t kROXor_FLAGS_JSON[]   = {0x19,0x37,0x35,0x38,0x30,0x2B,0x21,0x11,0x12,0x30,0x01,0x11,0x12,0x0E,0x06,0x0E,0x19,0x45,0x06,0x1E,0x01,0x01};
 static const uint8_t kROXor_CFG_DIR[]      = {0x19,0x37,0x35,0x38,0x30,0x2B,0x33,0x04,0x16,0x17,0x0D,0x0B,0x01,0x14};
@@ -200,8 +363,8 @@ static NSString * const kROConfigTargetFPSKey          = @"RO_TargetFPS";
                 _resolutionScale = 0.10f; _textureClampingEnabled = YES; _maxTextureDimension = 4;
                 _disableShadows = YES; _disablePostFX = YES; _targetFPS = 30; break;
             case ROPresetModeBalanced:
-                _resolutionScale = 1.0f; _textureClampingEnabled = YES; _maxTextureDimension = 512;
-                _disableShadows = YES; _disablePostFX = NO; _targetFPS = 60; break;
+                _resolutionScale = 1.0f; _textureClampingEnabled = NO; _maxTextureDimension = 512;
+                _disableShadows = NO; _disablePostFX = NO; _targetFPS = 0; break;
             case ROPresetModeManual:
                 if (_resolutionScale < 0.099 || _resolutionScale > 1.001) _resolutionScale = 1.0f;
                 if (_maxTextureDimension == 0) _maxTextureDimension = 512;
@@ -430,6 +593,39 @@ static void ROInstallResolutionHooks(void) {
     });
 }
 
+static int ROCapFPS = 0;
+
+static void ROUpdateCap(void) {
+    NSInteger fps = [ROConfig sharedConfig].targetFPS;
+    NSProcessInfo *p = [NSProcessInfo processInfo];
+    if (fps >= 0 && [[NSUserDefaults standardUserDefaults] boolForKey:@"RO_Thermal"] && (p.thermalState >= NSProcessInfoThermalStateSerious || p.lowPowerModeEnabled)) ;
+    __atomic_store_n(&ROCapFPS, (int)fps, __ATOMIC_RELAXED);
+}
+
+static void ROInstallPacing(void) {
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    id<MTLCommandBuffer> probe = [[dev newCommandQueue] commandBuffer];
+    if (!probe) return;
+    ROSwizzle([probe class], @selector(presentDrawable:), ^id(IMP o) {
+        return ^(id<MTLCommandBuffer> cb, id<MTLDrawable> d) {
+            int fps = __atomic_load_n(&ROCapFPS, __ATOMIC_RELAXED);
+            if (fps > 0) [cb presentDrawable:d afterMinimumDuration:1.0 / fps];
+            else ((void (*)(id, SEL, id))o)(cb, @selector(presentDrawable:), d);
+        };
+    });
+}
+
+static void ROInstallSmoothing(void) {
+    if ([ROConfig sharedConfig].presetMode == ROPresetModeBalanced) return; // Mặc định: giữ game gốc
+    ROUpdateCap();
+    ROInstallPacing();
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    for (NSString *name in @[NSProcessInfoThermalStateDidChangeNotification, NSProcessInfoPowerStateDidChangeNotification]) {
+        [nc addObserverForName:name object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) { ROUpdateCap(); }];
+    }
+    
+}
+
 // ============================================================
 // FAST FLAGS
 // ============================================================
@@ -488,6 +684,12 @@ static void ROInstallResolutionHooks(void) {
             [NSString stringWithFormat:@"%@/%@", RO_STR(CFG_DIR), RO_STR(FLAGS_JSON)]];
 }
 + (BOOL)writeFastFlagsConfigurationWithError:(NSError * _Nullable * _Nullable)error {
+    if ([ROConfig sharedConfig].presetMode == ROPresetModeBalanced) {
+        for (NSString *p in @[[self bundleSettingsPath], [self documentsSettingsPath], [self applicationSupportSettingsPath]])
+            [[NSFileManager defaultManager] removeItemAtPath:p error:nil];
+        return YES;
+    }
+
     NSDictionary *flags = [self currentFlagsDictionary];
     NSError *jsonError = nil;
     NSData *jsonData = [NSJSONSerialization dataWithJSONObject:flags options:NSJSONWritingPrettyPrinted error:&jsonError];
@@ -653,6 +855,95 @@ static void ROInstallResolutionHooks(void) {
 }
 @end
 
+static BOOL ROOverlayHidden = NO;
+
+static BOOL ROPref(NSString *k) { return [[NSUserDefaults standardUserDefaults] boolForKey:k]; }
+
+static double ROUsedMB(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    return info.phys_footprint / 1048576.0;
+}
+
+static void ROLightClean(void) {
+    [[NSURLCache sharedURLCache] removeAllCachedResponses];
+    malloc_zone_pressure_relief(NULL, 0);
+}
+
+@interface ROMemButton : UIView
+@property (nonatomic, strong) UILabel *label;
+@property (nonatomic, assign) BOOL busy;
+- (void)tick;
+@end
+
+@implementation ROMemButton
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor colorWithRed:0.10 green:0.14 blue:0.22 alpha:0.85];
+        self.layer.cornerRadius = frame.size.width / 2.0;
+        self.layer.borderWidth = 1.5;
+        self.layer.borderColor = [UIColor colorWithRed:0.35 green:0.62 blue:0.98 alpha:0.9].CGColor;
+        _label = [[UILabel alloc] initWithFrame:CGRectInset(self.bounds, 3, 3)];
+        _label.numberOfLines = 2;
+        _label.textAlignment = NSTextAlignmentCenter;
+        _label.textColor = [UIColor whiteColor];
+        _label.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
+        _label.adjustsFontSizeToFitWidth = YES;
+        [self addSubview:_label];
+        [self addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(clean)]];
+        [self addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
+    }
+    return self;
+}
+- (void)tick {
+    if (!self.hidden && !self.busy) self.label.text = [NSString stringWithFormat:@"▤ RAM\n%.0f MB", ROUsedMB()];
+}
+- (void)drag:(UIPanGestureRecognizer *)p {
+    UIView *sv = self.superview;
+    if (!sv) return;
+    CGPoint t = [p translationInView:sv];
+    CGFloat r = self.bounds.size.width / 2.0;
+    self.center = CGPointMake(MIN(MAX(self.center.x + t.x, r), sv.bounds.size.width - r),
+                              MIN(MAX(self.center.y + t.y, r), sv.bounds.size.height - r));
+    [p setTranslation:CGPointZero inView:sv];
+}
+- (void)clean {
+    if (self.busy) return;
+    self.busy = YES;
+    double before = ROUsedMB();
+    self.label.text = @"Đang\ndọn...";
+    ROLightClean();
+    // Báo "thiếu RAM" để game tự bỏ cache của nó
+    UIApplication *app = [UIApplication sharedApplication];
+    SEL warn = NSSelectorFromString(@"_performMemoryWarning");
+    if ([app respondsToSelector:warn]) ((void (*)(id, SEL))[app methodForSelector:warn])(app, warn);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        self.label.text = [NSString stringWithFormat:@"Đã giải\n%.0f MB", MAX(0.0, before - ROUsedMB())];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ self.busy = NO; });
+    });
+}
+@end
+
+static ROMemButton *ROMemView = nil;
+
+static void ROSyncRAMButton(UIView * _Nullable host) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            if (ROPref(@"RO_AutoClean")) ROLightClean();
+        }];
+    });
+    if (!ROMemView && host && ROPref(@"RO_RamBtn")) {
+        ROMemView = [[ROMemButton alloc] initWithFrame:CGRectMake(20, 170, 58, 58)];
+        [host addSubview:ROMemView];
+        NSTimer *t = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *x) { [ROMemView tick]; }];
+        [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
+    }
+    ROMemView.hidden = ROOverlayHidden || !ROPref(@"RO_RamBtn");
+    [ROMemView tick];
+}
 // ============================================================
 // MENU VIEW CONTROLLER
 // ============================================================
@@ -720,8 +1011,8 @@ static void ROMarkCleanExit(void);
     CGFloat availH = (turn ? v.width  : v.height) - in.top  - in.bottom - 16.0;
     if (availW <= 0 || availH <= 0) return CGAffineTransformIdentity;
 
-    static const CGFloat kCardW = 520.0;
-    static const CGFloat kCardH = 400.0;
+    static const CGFloat kCardW = 750.0;
+    static const CGFloat kCardH = 550.0;
     CGFloat k = MIN((CGFloat)1.0, MIN(availW / kCardW, availH / kCardH));
 
     CGAffineTransform t = CGAffineTransformMakeScale(k, k);
@@ -745,6 +1036,7 @@ static void ROMarkCleanExit(void);
     [super viewDidLoad];
     [self setupViewHierarchy];
     [self loadConfigIntoUI];
+    ROApplyFonts(self.dialogCard);
     if (@available(iOS 10.0, *)) {
         if ([UISelectionFeedbackGenerator class]) {
             self.selectionFeedback = [[UISelectionFeedbackGenerator alloc] init];
@@ -893,6 +1185,7 @@ static UIImage *ROSegmentedTintImage(UIColor *color, CGSize size) {
     fpsLabel.textColor = [UIColor whiteColor];
     fpsLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [self.subControlsContainer addSubview:fpsLabel];
+    RORainbow(fpsLabel);
 
     self.fpsControl = [[UISegmentedControl alloc] initWithItems:@[@"30", @"60", @"Tối đa"]];
     [self.fpsControl setBackgroundImage:normImg forState:UIControlStateNormal barMetrics:UIBarMetricsDefault];
@@ -1029,8 +1322,8 @@ static UIImage *ROSegmentedTintImage(UIColor *color, CGSize size) {
     [NSLayoutConstraint activateConstraints:@[
         [self.dialogCard.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
         [self.dialogCard.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
-        [self.dialogCard.widthAnchor  constraintEqualToConstant:520],
-        [self.dialogCard.heightAnchor constraintEqualToConstant:400],
+        [self.dialogCard.widthAnchor  constraintEqualToConstant:750],
+        [self.dialogCard.heightAnchor constraintEqualToConstant:550],
 
         [self.scrollView.topAnchor    constraintEqualToAnchor:self.dialogCard.topAnchor],
         [self.scrollView.leadingAnchor  constraintEqualToAnchor:self.dialogCard.leadingAnchor],
@@ -1052,7 +1345,7 @@ static UIImage *ROSegmentedTintImage(UIColor *color, CGSize size) {
         [self.presetControl.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16],
         [self.presetControl.heightAnchor constraintEqualToConstant:28],
 
-        [self.subControlsContainer.topAnchor constraintEqualToAnchor:self.presetControl.bottomAnchor constant:8],
+        [self.subControlsContainer.topAnchor constraintEqualToAnchor:self.presetControl.bottomAnchor constant:65],
         [self.subControlsContainer.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16],
         [self.subControlsContainer.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16],
 
@@ -1096,7 +1389,6 @@ static UIImage *ROSegmentedTintImage(UIColor *color, CGSize size) {
         [self.postFxSwitch.topAnchor constraintEqualToAnchor:self.shadowsSwitch.bottomAnchor constant:6],
         [self.postFxSwitch.trailingAnchor constraintEqualToAnchor:self.subControlsContainer.trailingAnchor],
 
-        [self.saveExitButton.topAnchor constraintEqualToAnchor:self.subControlsContainer.bottomAnchor constant:8],
         [self.saveExitButton.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16],
         [self.saveExitButton.heightAnchor constraintEqualToConstant:34],
 
@@ -1116,6 +1408,77 @@ static UIImage *ROSegmentedTintImage(UIColor *color, CGSize size) {
         [hintLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16],
         [hintLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-8]
     ]];
+
+
+    ROFontPicker *fontPicker = [[ROFontPicker alloc] init];
+    fontPicker.translatesAutoresizingMaskIntoConstraints = NO;
+    fontPicker.tag = 7001;
+    [self.contentView addSubview:fontPicker];
+    [NSLayoutConstraint activateConstraints:@[
+        [fontPicker.topAnchor constraintEqualToAnchor:self.presetControl.bottomAnchor constant:22],
+        [fontPicker.leadingAnchor constraintEqualToAnchor:self.presetControl.leadingAnchor],
+        [fontPicker.trailingAnchor constraintEqualToAnchor:self.presetControl.trailingAnchor],
+        [fontPicker.heightAnchor constraintEqualToConstant:28]
+    ]];
+    UILabel *fontTitle = [[UILabel alloc] init];
+    fontTitle.text = @"Chọn Font chữ";
+    fontTitle.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+    fontTitle.textColor = [UIColor colorWithWhite:1.0 alpha:0.70];
+    fontTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.contentView addSubview:fontTitle];
+    [NSLayoutConstraint activateConstraints:@[
+        [fontTitle.topAnchor constraintEqualToAnchor:self.presetControl.bottomAnchor constant:5],
+        [fontTitle.leadingAnchor constraintEqualToAnchor:self.presetControl.leadingAnchor]
+    ]];
+    __weak typeof(self) weakSelf = self;
+   UILabel *note = [[UILabel alloc] init];
+    note.text = @"Chú ý: sau khi chọn xong, bạn cần bấm Lưu và thoát thì mới có tác dụng.";
+    note.font = [UIFont systemFontOfSize:10];
+    note.textColor = [UIColor systemYellowColor];
+    note.adjustsFontSizeToFitWidth = YES;
+    note.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.contentView addSubview:note];
+    [NSLayoutConstraint activateConstraints:@[
+        [note.topAnchor constraintEqualToAnchor:fontPicker.bottomAnchor constant:4],
+        [note.leadingAnchor constraintEqualToAnchor:fontPicker.leadingAnchor],
+        [note.trailingAnchor constraintEqualToAnchor:fontPicker.trailingAnchor]
+    ]];
+
+
+[self ro_buildPerf];
+}
+
+- (void)ro_buildPerf {
+    NSArray *titles = @[@"Nút dọn RAM nổi", @"Tự dọn khi thiếu RAM", @"Hạ FPS khi máy nóng"];
+    NSArray *keys = @[@"RO_RamBtn", @"RO_AutoClean", @"RO_Thermal"];
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 4;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    for (NSUInteger i = 0; i < 3; i++) {
+        UILabel *l = [[UILabel alloc] init];
+        l.text = titles[i];
+        l.textColor = [UIColor whiteColor];
+        l.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+        UISwitch *s = [[UISwitch alloc] init];
+        s.tag = i;
+        s.on = ROPref(keys[i]);
+        [s addTarget:self action:@selector(ro_perfChanged:) forControlEvents:UIControlEventValueChanged];
+        [stack addArrangedSubview:[[UIStackView alloc] initWithArrangedSubviews:@[l, s]]];
+    }
+    [self.contentView addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:self.fpsControl.bottomAnchor constant:8],
+        [stack.leadingAnchor constraintEqualToAnchor:self.fpsControl.leadingAnchor],
+        [stack.trailingAnchor constraintEqualToAnchor:self.fpsControl.trailingAnchor],
+        [self.saveExitButton.topAnchor constraintEqualToAnchor:stack.bottomAnchor constant:8]
+    ]];
+}
+- (void)ro_perfChanged:(UISwitch *)s {
+    NSArray *keys = @[@"RO_RamBtn", @"RO_AutoClean", @"RO_Thermal"];
+    [[NSUserDefaults standardUserDefaults] setBool:s.on forKey:keys[s.tag]];
+    ROSyncRAMButton(self.parentViewController.view);
+    ROUpdateCap();
 }
 
 - (void)loadConfigIntoUI {
@@ -1180,8 +1543,8 @@ static UIImage *ROSegmentedTintImage(UIColor *color, CGSize size) {
         self.subControlsContainer.userInteractionEnabled = NO;
         self.subControlsContainer.alpha = 0.45;
         self.scaleTextField.text = @"1.00"; self.scaleSlider.value = 1.00f;
-        self.textureClampingSwitch.on = YES; self.shadowsSwitch.on = YES; self.postFxSwitch.on = NO;
-        self.fpsControl.selectedSegmentIndex = 1;
+        self.textureClampingSwitch.on = NO; self.shadowsSwitch.on = NO; self.postFxSwitch.on = NO;
+        self.fpsControl.selectedSegmentIndex = UISegmentedControlNoSegment;
         self.textureSizeControl.selectedSegmentIndex = 5;
     } else {
         NSUInteger dim = cfg.maxTextureDimension;
@@ -1207,9 +1570,9 @@ static UIImage *ROSegmentedTintImage(UIColor *color, CGSize size) {
     UIImage *normImg = ROSegmentedTintImage(segNormalTint,   CGSizeMake(1, 1));
 
     NSDictionary *attr = @{ NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.85],
-                            NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightMedium] };
+                            NSFontAttributeName: ROFont(12, UIFontWeightMedium)  };
     NSDictionary *attrSel = @{ NSForegroundColorAttributeName: [UIColor whiteColor],
-                               NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightBold] };
+                               NSFontAttributeName: ROFont(12, UIFontWeightBold)  };
 
     void (^apply)(UISegmentedControl *) = ^(UISegmentedControl *sc) {
         if (!sc) return;
@@ -1278,6 +1641,14 @@ static UIImage *ROSegmentedTintImage(UIColor *color, CGSize size) {
 }
 
 - (void)resetTapped {
+    for (NSString *k in @[@"RO_RamBtn", @"RO_AutoClean", @"RO_Thermal"]) [[NSUserDefaults standardUserDefaults] removeObjectForKey:k]; ROSyncRAMButton(nil);
+    [[NSUserDefaults standardUserDefaults] setInteger:0 forKey:kROFontKey];
+    ROFontPicker *fp = (ROFontPicker *)[self.contentView viewWithTag:7001];
+    fp.selectedSegmentIndex = 0;
+    [fp refresh];
+    ROApplyFonts(self.dialogCard);
+    ROApplyFonts(ROHudLabel);
+
     self.presetControl.selectedSegmentIndex = ROPresetModeBalanced;
     [self applyPresetUIState:ROPresetModeBalanced];
     [self highlightSelectedSegments];
@@ -1530,10 +1901,12 @@ static UIViewController * _Nullable ROGameViewController(void) {
         menu.onDismiss = ^{ weakSelf.menuViewController = nil; };
         [menu presentInParent:self.rootViewController];
         [self.rootViewController.view bringSubviewToFront:self.floatingButton];
+        if (ROMemView) [self.rootViewController.view bringSubviewToFront:ROMemView];
     }
 }
 - (nullable UIView *)hitTest:(CGPoint)point withEvent:(nullable UIEvent *)event {
     UIView *hit = [super hitTest:point withEvent:event];
+    if (ROMemView && [hit isDescendantOfView:ROMemView]) return hit;
 
     if (self.menuViewController) {
         UIViewController *pv = self.menuViewController.presentedViewController
@@ -1609,8 +1982,10 @@ shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRec
             [overlay.menuViewController dismissMenu];
         }
         overlay.floatingButton.hidden = YES;
+        ROOverlayHidden = YES; ROSyncRAMButton(nil);
     } else {
         overlay.floatingButton.hidden = NO;
+        ROOverlayHidden = NO; ROSyncRAMButton(nil);
         ROLayoutHud();
     }
 }
@@ -1631,6 +2006,7 @@ static void ROSafeModeCheck(void) {
         [[ROConfig sharedConfig] applyPreset:ROPresetModeBalanced];
         [[ROConfig sharedConfig] save];
         ROSafeModeTriggered = YES;
+        [d setInteger:0 forKey:kROFontKey];
         crashes = 0;
     }
     [d setInteger:crashes forKey:@"RO_Crashes"];
@@ -1698,7 +2074,7 @@ static void ROSharpen(UIView *view) {
 
 static void ROStartHUD(void) {
     if (RORealScale > 0) {
-        NSTimer *sharp = [NSTimer timerWithTimeInterval:0.15 repeats:YES block:^(NSTimer *t) {
+        NSTimer *sharp = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
             (void)t;
             ROPassThroughWindow *overlay = [ROPassThroughWindow sharedWindow];
             if (!overlay.hidden) ROSharpen(overlay);
@@ -1712,6 +2088,7 @@ static void ROStartHUD(void) {
     }
 
     ROAttachHud([ROPassThroughWindow sharedWindow]);
+    ROSyncRAMButton([ROPassThroughWindow sharedWindow].rootViewController.view);
     UILabel *hud = ROHudLabel;
 
     NSArray<NSString *> *modeNames = @[RO_STR(MODE_POT), RO_STR(MODE_BAL), RO_STR(MODE_MAN)];
@@ -1766,7 +2143,8 @@ static void ROOptimizerEntry(void) {
           (unsigned long)config.maxTextureDimension);
     ROSafeModeCheck();
     ROInstallFPSCap();
-    ROInstallMetalHooks();
+    ROInstallSmoothing();
+    if (config.presetMode != ROPresetModeBalanced) ROInstallMetalHooks();    ROInstallGameFontHook();
     ROInstallResolutionHooks();
     NSError *err = nil;
     if (![ROFastFlags writeFastFlagsConfigurationWithError:&err])
